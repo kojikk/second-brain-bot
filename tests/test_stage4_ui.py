@@ -140,19 +140,31 @@ async def test_run_loop_executes_local_tool(monkeypatch):
     assert "example.com" in out.text
 
 
-# --- web_search: парсинг, сухой ключ, лимитер ---
+# --- web_search: стек Tavily + Exa + Trafilatura ---
 
 @pytest.mark.asyncio
-async def test_web_search_formats_results(monkeypatch):
+async def test_bot_tools_registry_three_tools():
+    """В реестре три тула поиска: Tavily, Exa, чтение URL."""
+    assert set(bot_tools.TOOLS) >= {"web_search", "web_search_semantic", "read_url"}
+    desc = bot_tools.describe()
+    assert "query*" in desc and "url*" in desc
+
+
+@pytest.mark.asyncio
+async def test_tavily_formats_answer_and_results(monkeypatch):
     import httpx
 
-    fixture = {"web": {"results": [
-        {"title": "Тайтл", "url": "https://a.example", "description": "сниппет"},
-        {"title": "Ещё", "url": "https://b.example", "description": "два"},
-    ]}}
+    fixture = {"answer": "Nemotron — семейство моделей NVIDIA.",
+               "results": [
+                   {"title": "Тайтл", "url": "https://a.example",
+                    "content": "сниппет про модели"},
+                   {"title": "Ещё", "url": "https://b.example",
+                    "content": "два"},
+               ]}
 
     class _Resp:
         status_code = 200
+
         def json(self):
             return fixture
 
@@ -163,30 +175,101 @@ async def test_web_search_formats_results(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def get(self, url, **kw):
+        async def post(self, url, **kw):
+            assert url == web_search._TAVILY_URL
+            assert kw["json"]["api_key"]
             return _Resp()
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: _Client())
     monkeypatch.setattr(web_search, "_limiter", web_search._Limiter(10000))
-    monkeypatch.setattr(web_search, "BRAVE_API_KEY", "test-key")
-    out = await web_search.web_search({"query": "тест"})
-    assert "Тайтл" in out and "https://a.example" in out and "сниппет" in out
-    assert "Результаты поиска (2)" in out
+    monkeypatch.setattr(web_search, "TAVILY_API_KEY", "test-key")
+    out = await web_search.tavily_search({"query": "nemotron"})
+    assert "Короткий ответ: Nemotron" in out
+    assert "Тайтл" in out and "https://a.example" in out
+    assert "Поиск (2 результатов)" in out
 
 
 @pytest.mark.asyncio
-async def test_web_search_without_key(monkeypatch):
-    monkeypatch.setattr(web_search, "BRAVE_API_KEY", "")
-    out = await web_search.web_search({"query": "тест"})
+async def test_exa_formats_semantic_results(monkeypatch):
+    import httpx
+
+    fixture = {"results": [
+        {"title": "PKM обзор", "url": "https://pkm.example",
+         "text": "про личные базы знаний"},
+    ]}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return fixture
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None, **kw):
+            assert url == web_search._EXA_URL
+            assert headers["x-api-key"] == "exa-key"
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: _Client())
+    monkeypatch.setattr(web_search, "_limiter", web_search._Limiter(10000))
+    monkeypatch.setattr(web_search, "EXA_API_KEY", "exa-key")
+    out = await web_search.exa_search({"query": "личные базы знаний"})
+    assert "PKM обзор" in out and "https://pkm.example" in out
+    assert "Семантический поиск (1 результатов)" in out
+
+
+@pytest.mark.asyncio
+async def test_read_url_extracts_text(monkeypatch):
+    """Trafilatura-извлечение уходит в результат с капом символов."""
+    import trafilatura
+
+    monkeypatch.setattr(trafilatura, "fetch_url",
+                        lambda url: f"<html>{url}</html>")
+    monkeypatch.setattr(trafilatura, "extract",
+                        lambda html: "x" * 20000)
+    monkeypatch.setattr(web_search, "READ_URL_MAX_CHARS", 1000)
+    out = await web_search.read_url({"url": "https://a.example/article"})
+    assert out.startswith("xxxx")
+    assert "обрезано" in out
+    assert len(out) < 1100
+
+
+@pytest.mark.asyncio
+async def test_read_url_rejects_non_http(monkeypatch):
+    out = await web_search.read_url({"url": "ftp://example.com"})
+    assert "http" in out
+
+
+@pytest.mark.asyncio
+async def test_read_url_empty_extraction(monkeypatch):
+    import trafilatura
+
+    monkeypatch.setattr(trafilatura, "fetch_url", lambda url: "<html></html>")
+    monkeypatch.setattr(trafilatura, "extract", lambda html: "")
+    out = await web_search.read_url({"url": "https://paywall.example"})
+    assert "Paywall" in out or "сниппеты" in out
+
+
+@pytest.mark.asyncio
+async def test_tavily_without_key(monkeypatch):
+    monkeypatch.setattr(web_search, "TAVILY_API_KEY", "")
+    out = await web_search.tavily_search({"query": "тест"})
     assert "не настроен" in out
 
 
 @pytest.mark.asyncio
-async def test_web_search_rate_limited(monkeypatch):
+async def test_search_rate_limited_by_provider(monkeypatch):
     import httpx
 
     class _Resp:
         status_code = 429
+
         def json(self):
             return {}
 
@@ -197,10 +280,10 @@ async def test_web_search_rate_limited(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def get(self, url, **kw):
+        async def post(self, url, **kw):
             return _Resp()
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: _Client())
     monkeypatch.setattr(web_search, "_limiter", web_search._Limiter(10000))
-    monkeypatch.setattr(web_search, "BRAVE_API_KEY", "test-key")
-    assert "лимит" in await web_search.web_search({"query": "тест"})
+    monkeypatch.setattr(web_search, "TAVILY_API_KEY", "test-key")
+    assert "лимит" in await web_search.tavily_search({"query": "тест"})

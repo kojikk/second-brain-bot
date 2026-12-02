@@ -66,10 +66,14 @@ STRUCTURAL_TOOLS = {"move", "promote", "soft_delete"}
 # при любой ошибке — фолбэк на обычный HTML-путь (worker._send).
 TG_RICH = os.getenv("TG_RICH", "1") not in ("0", "false", "no")
 
-# ─── Веб-поиск (Brave Search API, free-tier 2000/мес) ────────────────────────
-BRAVE_API_KEY = _read_secret(os.getenv("BRAVE_API_KEY"), "BRAVE_API_KEY_FILE")
+# ─── Веб-поиск: стек Tavily + Exa + Trafilatura ──────────────────────────────
+# Tavily — ключевой поиск с готовым ответом; Exa — семантический поиск;
+# Trafilatura — локальное чтение страниц (ключи не нужны).
+TAVILY_API_KEY = _read_secret(os.getenv("TAVILY_API_KEY"), "TAVILY_API_KEY_FILE")
+EXA_API_KEY = _read_secret(os.getenv("EXA_API_KEY"), "EXA_API_KEY_FILE")
 SEARCH_MAX_RESULTS = int(os.getenv("SEARCH_MAX_RESULTS", "5"))
 SEARCH_RPM = float(os.getenv("SEARCH_RPM", "10"))
+READ_URL_MAX_CHARS = int(os.getenv("READ_URL_MAX_CHARS", "6000"))
 
 # ─── Mini App «Граф» ──────────────────────────────────────────────────────────
 # Встроенный HTTP-сервер отдаёт интерактивный граф вольта как Telegram Mini App.
