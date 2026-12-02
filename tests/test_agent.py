@@ -1,6 +1,7 @@
 """Агентский луп: извлечение tool-call, idempotency-инъекция, confirm-пауза, thinking."""
 import json
 
+import httpx
 import pytest
 
 import agent
@@ -394,3 +395,101 @@ async def test_edit_note_executes_without_user_confirm(monkeypatch):
     assert isinstance(out, Final)
     assert ("edit_note" in [n for n, _ in mcp.calls])
     assert any(n == "edit_note" and a.get("confirm") is True for n, a in mcp.calls)
+
+
+# --- обрезка результатов тулов (промпт не растёт квадратично) ---
+
+class _FatMCP:
+    """Тул, возвращающий огромный результат (read_file/search в худшем случае)."""
+
+    async def call_tool(self, name, args):
+        return "я" * 10_000
+
+    async def list_tools(self):
+        return [{"name": "read_file"}]
+
+
+@pytest.mark.asyncio
+async def test_loop_caps_oversized_tool_result(monkeypatch):
+    monkeypatch.setattr(agent, "TOOL_RESULT_MAX_CHARS", 100)
+
+    async def fake_complete(messages, model, request_type):
+        if any("[tool result]" in str(m.get("content", "")) for m in messages):
+            return "", "Готово, прочитал."
+        return "", '```tool\n{"tool": "read_file", "args": {"path": "big.md"}}\n```'
+    monkeypatch.setattr(agent, "_complete", fake_complete)
+
+    messages = [{"role": "user", "content": "прочитай big.md"}]
+    out = await agent.run_loop(_FatMCP(), messages, "m", "k", "capture")
+    assert isinstance(out, Final)
+    results = [m["content"] for m in messages
+               if str(m.get("content", "")).startswith("[tool result]")]
+    assert results, "результат тула не попал в историю"
+    assert "результат обрезан рантаймом" in results[0]
+    assert len(results[0]) < 200           # 100 символов + префикс + метка
+
+
+# --- классификация ошибок провайдера ---
+
+def _client_raising(exc):
+    from types import SimpleNamespace
+
+    class _Completions:
+        async def create(self, **kw):
+            raise exc
+
+    return lambda: SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
+
+
+def _http_response(status: int):
+    import httpx
+    return httpx.Response(status_code=status,
+                          request=httpx.Request("POST", "https://example.invalid/v1"))
+
+
+def _status_error(status: int, message: str):
+    import openai
+    return openai.APIStatusError(message, response=_http_response(status), body=None)
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_becomes_llm_unavailable(monkeypatch):
+    import openai
+    from agent import LLMUnavailable
+
+    monkeypatch.setattr(agent, "_client", _client_raising(
+        openai.RateLimitError("429 slow down", response=_http_response(429), body=None)))
+    with pytest.raises(LLMUnavailable):
+        await agent._complete([{"role": "user", "content": "x"}], "m", "capture")
+
+
+@pytest.mark.asyncio
+async def test_quota_403_becomes_llm_unavailable(monkeypatch):
+    from agent import LLMUnavailable
+
+    err = _status_error(403, "Error code: 403 - insufficient_user_quota")
+    monkeypatch.setattr(agent, "_client", _client_raising(err))
+    with pytest.raises(LLMUnavailable):
+        await agent._complete([{"role": "user", "content": "x"}], "m", "capture")
+
+
+@pytest.mark.asyncio
+async def test_connection_error_becomes_llm_unavailable(monkeypatch):
+    import openai
+    from agent import LLMUnavailable
+
+    exc = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+    monkeypatch.setattr(agent, "_client", _client_raising(exc))
+    with pytest.raises(LLMUnavailable):
+        await agent._complete([{"role": "user", "content": "x"}], "m", "capture")
+
+
+@pytest.mark.asyncio
+async def test_bad_key_stays_fatal(monkeypatch):
+    """401 (битый ключ) ретрай не лечит — исключение уходит terminally наверх."""
+    import openai
+
+    err = openai.AuthenticationError("bad key", response=_http_response(401), body=None)
+    monkeypatch.setattr(agent, "_client", _client_raising(err))
+    with pytest.raises(openai.AuthenticationError):
+        await agent._complete([{"role": "user", "content": "x"}], "m", "capture")

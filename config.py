@@ -78,6 +78,16 @@ MCP_RETRY_BASE_SEC = float(os.getenv("MCP_RETRY_BASE_SEC", "5"))
 MCP_RETRY_MAX_SEC  = float(os.getenv("MCP_RETRY_MAX_SEC", "300"))
 # Сколько секунд «processing» считается зависшим (crash-recovery возобновляет).
 STALE_PROCESSING_SEC = int(os.getenv("STALE_PROCESSING_SEC", "120"))
+# Сколько символов результата одного тула попадает в промпт (иначе read_file/search
+# раздувают контекст и шаг стоит квадратично дороже).
+TOOL_RESULT_MAX_CHARS = int(os.getenv("TOOL_RESULT_MAX_CHARS", "6000"))
+# Таймаут одного запроса к LLM (SDK-дефолт молча висит минуту на каждый шаг).
+LLM_TIMEOUT_SEC = float(os.getenv("LLM_TIMEOUT_SEC", "120"))
+# Сколько раз ретраить элемент при недоступности ПРОВАЙДЕРА LLM (сеть/429/5xx/квота),
+# прежде чем оформить его как ошибку. MCPUnavailable ретраится бессрочно (Desktop спит).
+MAX_PROVIDER_ATTEMPTS = int(os.getenv("MAX_PROVIDER_ATTEMPTS", "8"))
+# Хранить завершённые элементы очереди столько дней (чистка queue.db).
+DONE_KEEP_DAYS = int(os.getenv("DONE_KEEP_DAYS", "30"))
 
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Moscow")
 

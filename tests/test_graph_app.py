@@ -261,6 +261,17 @@ async def test_snapshot_all_code_ns(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_healthz_ok():
+    """Healthcheck-эндпоинт для docker: процесс жив, порт обслуживается."""
+    app = web.Application()
+    app.router.add_get('/healthz', graph_app._healthz)
+    async with TestClient(TestServer(app)) as client:
+        r = await client.get('/healthz')
+        assert r.status == 200
+        assert (await r.json())["status"] == "ok"
+
+
+@pytest.mark.asyncio
 async def test_lan_login_session_logout_and_origin(monkeypatch, tmp_path):
     graph_app._sessions.clear()
     graph_app._attempts.clear()

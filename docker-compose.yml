@@ -30,6 +30,17 @@ services:
     container_name: second-brain-bot
     restart: unless-stopped
     user: "10001"
+    # Healthcheck: Mini App-сервер отвечает на /healthz (поднят вместе с ботом).
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5).status == 200)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    # Потолки ресурсов: граф-снапшоты и история диалога держатся в памяти.
+    mem_limit: 512m
+    cpus: 1.0
     security_opt:
       - no-new-privileges:true
     cap_drop:

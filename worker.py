@@ -15,6 +15,7 @@ import asyncio
 import html as html_module
 import json
 import logging
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -22,8 +23,9 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
 import agent
+import config
 import queue_db as q
-from agent import Confirm, Final
+from agent import Confirm, Final, LLMUnavailable
 from brain import Brain
 from config import (
     MCP_RETRY_BASE_SEC, MCP_RETRY_MAX_SEC, TIMEZONE, WORKER_POLL_SEC,
@@ -34,6 +36,21 @@ from tg_render import to_telegram_html
 logger = logging.getLogger(__name__)
 
 _THINKING_MAX_LEN = 3000
+
+# Текст ошибки уходит пользователю в чат и в БД/логи — вычищаем URL (токен бота
+# живёт в пути api.telegram.org) и токено-подобные строки любого провайдера.
+_URL_RE = re.compile(r"https?://\S+")
+_SECRET_RE = re.compile(
+    r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}"      # telegram-токен 123456:AA...
+    r"|\b(?:nvapi|sk|pk)-[A-Za-z0-9_-]{16,}"   # ключи провайдеров
+    r"|\b[A-Za-z0-9_-]{48,}"                   # прочие длинные ключи
+)
+
+
+def _safe_error(text: str) -> str:
+    """Санитайзер текста ошибки: без URL и токенов."""
+    text = _URL_RE.sub("[url]", str(text))
+    return _SECRET_RE.sub("[secret]", text)
 
 
 def _today() -> str:
@@ -53,6 +70,7 @@ def _user_error_message(err: str) -> str:
     (не прошло предоплатное списание, текст на китайском «预扣费额度失败»).
     Матчим по машинному коду/подстрокам, language-independent.
     """
+    err = _safe_error(err)
     low = err.lower()
     if (("insufficient" in low and "balance" in low)
             or "insufficient_user_quota" in low
@@ -99,6 +117,32 @@ def _confirm_kb(item_id: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton("Подтвердить", callback_data=f"cy:{item_id}"),
         InlineKeyboardButton("Отмена", callback_data=f"cn:{item_id}"),
     ]])
+
+
+_RETRY_GAVE_UP = ("\n\nСообщение осталось в ошибках — попробуй позже "
+                  "или напиши ещё раз.")
+
+
+async def _handle_provider_failure(bot, item, err: str) -> None:
+    """Провайдер LLM недоступен (сеть/429/5xx/квота): элемент назад в очередь.
+
+    До MAX_PROVIDER_ATTEMPTS ретраим с бэкоффом и уведомляем пользователя
+    один раз; после — оформляем терминальной ошибкой с понятным текстом.
+    """
+    safe = _safe_error(err)
+    attempts = q.requeue(item["id"], safe)
+    if attempts >= config.MAX_PROVIDER_ATTEMPTS:
+        q.mark_error(item["id"], safe)
+        await _send(bot, item["chat_id"], _user_error_message(err) + _RETRY_GAVE_UP)
+        return
+    if not item["offline_notified"]:
+        await _send(
+            bot, item["chat_id"],
+            "Провайдер сейчас недоступен — сообщение в очереди, "
+            "повторю автоматически.",
+        )
+        q.mark_offline_notified(item["id"])
+    await asyncio.sleep(_backoff(attempts))
 
 
 async def _handle_outcome(bot, item, outcome) -> None:
@@ -176,6 +220,9 @@ async def run_worker(bot, mcp: MCPClient, brain: Brain) -> None:
     recovered = q.recover_processing()
     if recovered:
         logger.info("crash-recovery: возобновлено %d зависших элементов", recovered)
+    pruned = q.prune_done()
+    if pruned:
+        logger.info("очистка очереди: удалено %d завершённых элементов", pruned)
 
     while True:
         item = q.claim_resume()
@@ -188,6 +235,9 @@ async def run_worker(bot, mcp: MCPClient, brain: Brain) -> None:
 
         try:
             await _process(bot, mcp, brain, item, is_resume)
+        except LLMUnavailable as e:
+            logger.warning("провайдер LLM недоступен: %s", e)
+            await _handle_provider_failure(bot, item, str(e))
         except MCPUnavailable as e:
             attempts = q.requeue(item["id"], str(e))
             logger.warning("MCP недоступен (попытка %d): %s", attempts, e)
@@ -201,5 +251,5 @@ async def run_worker(bot, mcp: MCPClient, brain: Brain) -> None:
             await asyncio.sleep(_backoff(attempts))
         except Exception as e:
             logger.exception("обработка элемента %s упала", item["id"])
-            q.mark_error(item["id"], str(e))
+            q.mark_error(item["id"], _safe_error(str(e)))
             await _send(bot, item["chat_id"], _user_error_message(str(e)))

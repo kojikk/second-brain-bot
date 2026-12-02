@@ -18,7 +18,7 @@ Durable-очередь на SQLite — центральная гарантия �
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 
@@ -223,6 +223,48 @@ def set_decision(item_id: int, decision: str) -> bool:
             (decision, _now(), item_id),
         )
         return True
+
+
+def prune_done(days: int | None = None) -> int:
+    """Удалить завершённые элементы старше DONE_KEEP_DAYS (queue.db не растёт)."""
+    days = config.DONE_KEEP_DAYS if days is None else days
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM queue WHERE status='done' AND updated_at < ?", (cutoff,))
+        return cur.rowcount or 0
+
+
+def reset_errors() -> int:
+    """Вернуть элементы из 'error' в 'pending' (догон хвоста после сбоев провайдера)."""
+    with _connect() as conn:
+        cur = conn.execute(
+            """UPDATE queue
+               SET status='pending', attempts=0, last_error=NULL, updated_at=?
+               WHERE status='error'""",
+            (_now(),),
+        )
+        return cur.rowcount or 0
+
+
+# ─── Операционный CLI ────────────────────────────────────────────────────────
+# python queue_db.py --prune-done 30     — чистка завершённых
+# python queue_db.py --reset-errors      — догнать элементы из ошибок
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Обслуживание durable-очереди")
+    parser.add_argument("--prune-done", type=int, metavar="DAYS",
+                        help="удалить 'done' старше DAYS дней")
+    parser.add_argument("--reset-errors", action="store_true",
+                        help="вернуть 'error' в 'pending'")
+    args = parser.parse_args()
+    init_db()
+    if args.prune_done is not None:
+        print(f"удалено завершённых: {prune_done(args.prune_done)}")
+    if args.reset_errors:
+        print(f"возвращено из ошибок: {reset_errors()}")
 
 
 # ─── Диалоговая память ────────────────────────────────────────────────────────

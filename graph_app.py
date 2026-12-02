@@ -445,6 +445,11 @@ async def _api_logout(request: web.Request) -> web.Response:
 
 # ─── HTTP-хэндлеры ────────────────────────────────────────────────────────────
 
+async def _healthz(_request: web.Request) -> web.Response:
+    """Лёгкий healthcheck для docker: процесс жив и порт обслуживается."""
+    return web.json_response({"status": "ok"})
+
+
 async def _index(_request: web.Request) -> web.Response:
     try:
         with open(_WEBAPP_INDEX, encoding="utf-8") as f:
@@ -534,6 +539,7 @@ async def start(mcp: MCPClient) -> web.AppRunner:
     app["mcp"] = mcp
     app.add_routes([
         web.get("/", _index),
+        web.get("/healthz", _healthz),
         web.post("/api/login", _api_login),
         web.post("/api/logout", _api_logout),
         web.post("/api/graph", _api_graph),

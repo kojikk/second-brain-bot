@@ -21,16 +21,34 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from openai import AsyncOpenAI
+from openai import (
+    AsyncOpenAI, APIConnectionError, APIStatusError, APITimeoutError,
+    InternalServerError, RateLimitError,
+)
 
 from config import (
     CLAUDE_API_KEY, CLAUDE_BASE_URL, CLAUDE_MODEL, CLAUDE_THINKING_MODEL,
-    MAX_STEPS, STRUCTURAL_TOOLS,
+    MAX_STEPS, STRUCTURAL_TOOLS, LLM_TIMEOUT_SEC, TOOL_RESULT_MAX_CHARS,
 )
 import usage_tracker
 from mcp_client import MCPClient
 
 logger = logging.getLogger(__name__)
+
+
+class LLMUnavailable(Exception):
+    """Провайдер LLM временно недоступен (сеть/таймаут/429/5xx/кончилась квота).
+
+    Элемент очереди при этом НЕ теряется: worker ретраит его с бэкоффом
+    (LEAST-once + retry), а не оформляет терминальной ошибкой.
+    """
+
+
+# Признаки «кончились деньги/квота» в теле ошибки провайдера (language-independent).
+def _is_quota_error(text: str) -> bool:
+    low = text.lower()
+    return "insufficient" in low or "insufficient_user_quota" in low or "预扣费额度" in text
+
 
 # Ленивая инициализация: клиент требует api_key, а импорт модуля не должен
 # падать без секретов (тесты/коллекция pytest импортируют agent без креденшелов).
@@ -40,7 +58,10 @@ _llm: AsyncOpenAI | None = None
 def _client() -> AsyncOpenAI:
     global _llm
     if _llm is None:
-        _llm = AsyncOpenAI(api_key=CLAUDE_API_KEY, base_url=CLAUDE_BASE_URL)
+        # max_retries=0: повторы — на уровне очереди (worker.requeue),
+        # иначе SDK-ретраи удлиняют шаг и маскируют причину в логах.
+        _llm = AsyncOpenAI(api_key=CLAUDE_API_KEY, base_url=CLAUDE_BASE_URL,
+                           timeout=LLM_TIMEOUT_SEC, max_retries=0)
     return _llm
 
 # Аддитивные write-инструменты Vault MCP, принимающие idempotency_key.
@@ -183,6 +204,17 @@ def _inject_idempotency(name: str, args: dict, item_key: str) -> dict:
     return {**args, "idempotency_key": f"{item_key}:{digest}"}
 
 
+def _cap_result(text: str) -> str:
+    """Обрезать результат тула: один read_file/search не должен раздувать шаг.
+
+    Каждый шаг пересылает весь диалог, поэтому неограниченный результат
+    растит стоимость сообщения квадратично (реальный расход 2026-06).
+    """
+    if len(text) > TOOL_RESULT_MAX_CHARS:
+        return text[:TOOL_RESULT_MAX_CHARS] + "\n…[результат обрезан рантаймом]"
+    return text
+
+
 async def build_seed(system_prompt: str, today: str, tools: list[dict],
                      user_text: str, history: list[dict] | None = None,
                      prefetch: list[tuple[str, dict, str]] | None = None) -> list[dict]:
@@ -217,9 +249,20 @@ async def _complete(messages: list[dict], model: str,
     """
     # Thinking-модели тратят выход на размышления — даём им бюджет пошире.
     max_tokens = 6144 if "thinking" in model else 2048
-    resp = await _client().chat.completions.create(
-        model=model, max_tokens=max_tokens, messages=messages, temperature=0.1,
-    )
+    try:
+        resp = await _client().chat.completions.create(
+            model=model, max_tokens=max_tokens, messages=messages, temperature=0.1,
+        )
+    except (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError) as e:
+        # Сеть/таймаут/429/5xx — временные: ретраим элемент, а не хороним его.
+        raise LLMUnavailable(f"провайдер LLM недоступен: {e}") from e
+    except APIStatusError as e:
+        # 402/403-квота и любые 5xx — тоже временные (баланс можно пополнить);
+        # остальные статусы (401 битый ключ, 400 битый запрос) — терминальные.
+        if e.status_code in (402, 429) or e.status_code >= 500 or _is_quota_error(str(e)):
+            raise LLMUnavailable(f"провайдер LLM: {e}") from e
+        raise
+
     prompt_text = "\n".join(str(m.get("content", "")) for m in messages)
     usage_tracker.record_completion(resp, model, request_type, prompt_text)
     msg = resp.choices[0].message if resp.choices else None
@@ -322,6 +365,7 @@ async def run_loop(mcp: MCPClient, messages: list[dict], model: str,
                 except Exception:
                     pass
 
+        result = _cap_result(result)
         logger.info("step[%d] %s(%s) → %s", step, name, list(args.keys()), result[:80])
         messages.append({"role": "user", "content": f"[tool result] {result}"})
         used_tool = True

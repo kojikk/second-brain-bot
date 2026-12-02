@@ -98,3 +98,34 @@ def test_dialog_trims_tail_and_caps_content(tmp_path):
     assert len(hist) <= q._DIALOG_KEEP
     assert hist[-1]["content"] == "х" * q._DIALOG_CONTENT_CAP
     assert hist[0]["content"] != "сообщение 0"  # старьё подрезано
+
+
+# --- обслуживание: чистка done, догон error ---
+
+def test_prune_done_drops_old_keeps_fresh(tmp_path):
+    _fresh(tmp_path)
+    q.enqueue("old", 1, 1, "x")
+    a = q.claim_next()
+    q.mark_done(a["id"])
+    with q._connect() as conn:
+        conn.execute("UPDATE queue SET updated_at=? WHERE id=?",
+                     ("2020-01-01T00:00:00+00:00", a["id"]))
+    q.enqueue("new", 1, 1, "y")
+    b = q.claim_next()
+    q.mark_done(b["id"])
+    assert q.prune_done(30) == 1
+    assert q.counts().get("done") == 1     # свежий остался
+
+
+def test_reset_errors_back_to_pending(tmp_path):
+    _fresh(tmp_path)
+    q.enqueue("k1", 1, 1, "x")
+    item = q.claim_next()
+    q.requeue(item["id"], "net down")      # attempts=1, pending
+    q.mark_error(item["id"], "fail")       # терминальная ошибка
+    assert q.counts().get("error") == 1
+    assert q.reset_errors() == 1
+    assert q.counts().get("pending") == 1
+    assert q.counts().get("error") is None
+    resumed = q.claim_next()
+    assert resumed["status"] == "processing" and resumed["attempts"] == 0
