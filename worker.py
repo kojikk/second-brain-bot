@@ -192,18 +192,56 @@ async def _prefetch_vault(mcp: MCPClient, user_text: str) -> list[tuple[str, dic
     return out
 
 
+async def _parse_attachment_if_needed(item) -> None:
+    """Распознать вложение элемента (документ/фото) и сохранить текст.
+
+    Парсинг идёт в ВОРКЕРЕ, не в хэндлере Telegram: длинные документы не
+    должны stall-ить приём сообщений. REPARSING после рестарта исключён
+    флагом parsed в attachment.
+    """
+    raw = item["attachment"]
+    if not raw:
+        return
+    meta = json.loads(raw)
+    if meta.get("parsed"):
+        return
+    import documents
+
+    try:
+        data = _read_attachment(meta["path"])
+        text, doc_meta = await documents.parse_document(
+            data, meta.get("filename", ""), meta.get("mime", ""))
+    except Exception as e:
+        # Терминальная ошибка элемента: run_worker её отметит и уведомит.
+        logger.exception("распознавание вложения упало: %s", e)
+        raise
+
+    if not documents.is_recognizable(text):
+        text = "(распознавание не дало текста — возможно, фото без текста)"
+    feed = documents.build_feed_text(meta["path"], {**meta, **doc_meta}, text)
+    q.mark_parsed(item["id"], feed, doc_meta)
+
+
+def _read_attachment(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
 async def _process(bot, mcp: MCPClient, brain: Brain, item, is_resume: bool) -> None:
-    model = agent.decide_model(item["text"], bool(item["force_sonnet"]))
     item_key = item["idempotency_key"]
 
     if is_resume:
         messages = json.loads(item["messages"])
         pending = json.loads(item["pending_tool"])
         approved = item["confirm_decision"] == "yes"
+        model = agent.decide_model(item["text"], bool(item["force_sonnet"]))
         outcome = await agent.resume_after_confirm(
             mcp, messages, pending, approved, model, item_key, "capture",
         )
     else:
+        await _parse_attachment_if_needed(item)
+        item = q.get_item(item["id"]) or item     # текст обновлён после парсинга
+        model = agent.decide_model(item["text"], bool(item["force_sonnet"]))
         brain_text = await brain.get()           # может бросить MCPUnavailable
         tools = await mcp.list_tools()           # ← до любых записей: безопасно реквью
         history = q.recent_dialog(item["chat_id"])

@@ -64,6 +64,7 @@ services:
       - QUEUE_DB_PATH=/app/data/queue.db
       - USAGE_DB_PATH=/app/data/usage.db
       - GRAPH_DIR=/app/data/graph
+      - ATTACHMENTS_DIR=/app/data/attachments
     # Mini App «Граф»: Caddy (ingress) проксирует brain.kojikk.ru →
     # host.docker.internal:8090. Наружу порт не торчит — роутер пробрасывает
     # только 80/8443 на caddy; 8090 виден лишь хосту и LAN.

@@ -15,12 +15,16 @@ Durable-очередь на SQLite — центральная гарантия �
 Все операции — короткие, выполняются из единственного потока event-loop'а
 (хэндлеры Telegram и воркер живут в одном loop), поэтому соединение на вызов.
 """
+import json
+import logging
 import os
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
 import config
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -34,6 +38,15 @@ def _connect() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=FULL")
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Идемпотентные миграции боевой БД (ALTER ... ADD COLUMN)."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(queue)")}
+    if columns and "attachment" not in columns:
+        # attachment: JSON {path, filename, mime, size, pages, truncated, parsed}
+        conn.execute("ALTER TABLE queue ADD COLUMN attachment TEXT")
+        logger.info("queue: добавлена колонка attachment")
 
 
 def init_db() -> None:
@@ -54,12 +67,14 @@ def init_db() -> None:
                 attempts         INTEGER NOT NULL DEFAULT 0,
                 last_error       TEXT,
                 offline_notified INTEGER NOT NULL DEFAULT 0,
+                attachment       TEXT,            -- JSON вложения (документы/фото)
                 created_at       TEXT NOT NULL,
                 updated_at       TEXT NOT NULL
             )
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_queue_status ON queue(status, id)")
+        _migrate(conn)
         # Короткая диалоговая память: последние реплики чата подмешиваются в
         # контекст агента (долгая память — это вольт, не эта таблица).
         conn.execute(
@@ -77,18 +92,23 @@ def init_db() -> None:
 
 
 def enqueue(idempotency_key: str, chat_id: int, user_id: int, text: str,
-            force_sonnet: bool = False) -> tuple[int, bool]:
+            force_sonnet: bool = False,
+             attachment: dict | None = None) -> tuple[int, bool]:
     """Поставить сообщение в очередь. Возвращает (id, created).
 
-    created=False, если ключ уже был (идемпотентность на уровне приёма)."""
+    created=False, если ключ уже был (идемпотентность на уровне приёма).
+    attachment — JSON вложения (документы/фото): путь к оригиналу + метаданные,
+    распознаётся в воркере."""
     ts = _now()
+    att = json.dumps(attachment, ensure_ascii=False) if attachment else None
     with _connect() as conn:
         cur = conn.execute(
             """INSERT OR IGNORE INTO queue
                (idempotency_key, chat_id, user_id, text, status, force_sonnet,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)""",
-            (idempotency_key, chat_id, user_id, text, 1 if force_sonnet else 0, ts, ts),
+                attachment, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+            (idempotency_key, chat_id, user_id, text, 1 if force_sonnet else 0,
+             att, ts, ts),
         )
         if cur.rowcount == 0:
             row = conn.execute(
@@ -96,6 +116,29 @@ def enqueue(idempotency_key: str, chat_id: int, user_id: int, text: str,
             ).fetchone()
             return (row["id"], False)
         return (cur.lastrowid, True)
+
+
+def get_item(item_id: int) -> sqlite3.Row | None:
+    """Строка очереди по id (перечитать после парсинга вложения)."""
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM queue WHERE id=?", (item_id,)).fetchone()
+
+
+def mark_parsed(item_id: int, feed_text: str, meta: dict) -> None:
+    """Сохранить извлечённый текст: повторный парсинг не нужен.
+
+    meta домёрживается в attachment с parsed=True — рестарт посреди обработки
+    не приводит к распознаванию того же документа заново.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT attachment FROM queue WHERE id=?", (item_id,)).fetchone()
+        attachment = json.loads(row["attachment"]) if row and row["attachment"] else {}
+        attachment = {**attachment, **meta, "parsed": True}
+        conn.execute(
+            "UPDATE queue SET text=?, attachment=?, updated_at=? WHERE id=?",
+            (feed_text, json.dumps(attachment, ensure_ascii=False), _now(), item_id),
+        )
 
 
 def recover_processing() -> int:

@@ -100,6 +100,16 @@ DONE_KEEP_DAYS = int(os.getenv("DONE_KEEP_DAYS", "30"))
 
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Moscow")
 
+# ─── Вложения (документы, фото, чеки) ─────────────────────────────────────────
+ATTACHMENTS_DIR   = os.getenv("ATTACHMENTS_DIR", "/app/data/attachments")
+ATTACHMENT_MAX_MB = int(os.getenv("ATTACHMENT_MAX_MB", "20"))
+# nemotron-3.5-parse — НЕ OpenAI-чат: multipart /v1/parse, одна страница-картинка.
+PARSE_URL         = os.getenv(
+    "PARSE_URL", "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse")
+PARSE_TIMEOUT_SEC = float(os.getenv("PARSE_TIMEOUT_SEC", "300"))
+PARSE_MAX_PAGES   = int(os.getenv("PARSE_MAX_PAGES", "10"))
+PARSE_MIN_CHARS   = int(os.getenv("PARSE_MIN_CHARS", "10"))
+
 # ─── Учёт расхода токенов ─────────────────────────────────────────────────────
 # NVIDIA free-tier денег не тратит: PRICING пустой → стоимость 0 (оставлен для
 # провайдеров с оплатой). Учитываем токены и счётчик запросов против квоты.

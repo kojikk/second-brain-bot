@@ -287,15 +287,49 @@ async def handle_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 @auth
 async def handle_attachment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Вложения (кроме голосовых) пока не обрабатываются в контексте модели (p4).
+    """Документы/фото/чеки: сохраняем оригинал на сервере и ставим в очередь.
 
-    Бинарные оригиналы (PDF/картинки) в вольт не пушатся: add_raw — только
-    текст, а оригиналы кладутся в _attachments/ через ФС на Desktop."""
-    await update.message.reply_text(
-        "Пока работаю с текстом и голосовыми.\n"
-        "Пришли мысль текстом или голосом — разложу по вольту. Файл-оригинал "
-        "(PDF, картинку) положи в _attachments/ вольта через Desktop."
+    Распознавание (nemotron-3.5-parse) делает ВОРКЕР — хэндлер остаётся тонким:
+    скачал → сохранил → enqueue с attachment-метаданными → ack."""
+    import documents
+
+    msg = update.message
+    media = msg.document or (msg.photo[-1] if msg.photo else None)
+    if media is None or not _is_parseable(
+            getattr(media, "file_name", None) or "photo.jpg",
+            getattr(media, "mime_type", None) or ""):
+        await msg.reply_text(
+            "Пока работаю с текстом, голосовыми, фото и документами "
+            "(PDF или картинками)."
+        )
+        return
+    filename = getattr(media, "file_name", None) or "photo.jpg"
+    mime = getattr(media, "mime_type", None) or ""
+    try:
+        tg_file = await ctx.bot.get_file(media.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+        path, meta = documents.save_attachment(data, filename, mime)
+    except Exception as e:
+        logger.exception("не удалось принять вложение")
+        await msg.reply_text(f"Не смог принять файл: {e}")
+        return
+
+    attachment = {**meta, "path": path, "parsed": False}
+    _, created = q.enqueue(
+        f"tg:{msg.chat_id}:{msg.message_id}", msg.chat_id, msg.from_user.id,
+        f"(вложение {filename})", False, attachment=attachment,
     )
+    await msg.reply_text(
+        "Принял, распознаю и разберу по вольту…" if created
+        else "Это сообщение уже в работе."
+    )
+
+
+def _is_parseable(filename: str, mime: str) -> bool:
+    """Принимаем только то, что умеет parse: PDF и картинки."""
+    low = filename.lower()
+    return (mime.startswith("image/") or mime == "application/pdf"
+            or low.endswith((".pdf", ".png", ".jpg", ".jpeg")))
 
 
 # ─── Колбэки кнопок подтверждения ─────────────────────────────────────────────
