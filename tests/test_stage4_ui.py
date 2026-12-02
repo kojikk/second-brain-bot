@@ -15,14 +15,16 @@ async def test_send_rich_message_payload(monkeypatch):
     seen = {}
 
     async def fake_call(method, payload):
-        seen.update({"method": method, **payload})
+        seen.update({"method": method, "payload": payload})
         return {"message_id": 1}
 
     monkeypatch.setattr(tg_api, "_call", fake_call)
     await tg_api.send_rich_message(42, "# Заголовок\n- пункт")
     assert seen["method"] == "sendRichMessage"
-    assert seen["chat_id"] == 42
-    assert "Заголовок" in seen["markdown"]
+    payload = seen["payload"]
+    assert payload["chat_id"] == 42
+    assert "Заголовок" in payload["rich_message"]["markdown"]
+    assert "reply_markup" not in payload            # None не шлём
 
 
 @pytest.mark.asyncio

@@ -31,11 +31,10 @@ async def send_rich_message(chat_id: int, markdown: str,
     """Сообщение с rich-разметкой (заголовки, списки, таблицы, цитаты).
 
     markdown — GFM-подобный диалект Telegram (см. /bots/api/rich-messages):
-    он берёт наш обычный markdown без конвертации. reply_markup — dict
-    InlineKeyboardMarkup (confirm-кнопки).
+    он берёт наш обычный markdown без конвертации, внутри rich_message.
+    reply_markup — dict InlineKeyboardMarkup (confirm-кнопки).
     """
-    return await _call("sendRichMessage", {
-        "chat_id": chat_id,
-        "markdown": markdown,
-        "reply_markup": reply_markup,
-    })
+    payload: dict = {"chat_id": chat_id, "rich_message": {"markdown": markdown}}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return await _call("sendRichMessage", payload)
