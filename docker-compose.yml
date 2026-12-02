@@ -72,7 +72,7 @@ services:
     secrets:
       - mcp_token
       - telegram_token
-      - claude_api_key
+      - nvidia_api_key
     volumes:
       - ./data:/app/data
     logging:
