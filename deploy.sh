@@ -11,7 +11,7 @@ echo "=== Running tests (against freshly built image) ==="
 docker compose run --rm --no-deps \
   -e TELEGRAM_ALLOWED_USER_ID=1 \
   -e MCP_URL=http://127.0.0.1:8788/mcp \
-  -e MCP_TOKEN_FILE= -e TELEGRAM_BOT_TOKEN_FILE= -e CLAUDE_API_KEY_FILE= \
+  -e MCP_TOKEN_FILE= -e TELEGRAM_BOT_TOKEN_FILE= -e NVIDIA_API_KEY_FILE= \
   second-brain-bot pytest tests/ -v
 
 echo ""
