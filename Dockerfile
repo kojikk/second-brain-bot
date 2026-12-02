@@ -13,8 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Python-зависимости отдельным слоем для кэша.
+# cache-mount: скачанные wheels переживают неудачные сборки (прокси флейкает).
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt
 
 COPY . .
 
