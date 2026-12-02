@@ -88,3 +88,5 @@ secrets:
     file: ./secrets/telegram_token
   nvidia_api_key:
     file: ./secrets/nvidia_api_key
+  # Файлы секретов должны быть читаемы uid контейнера (10001): либо 644,
+  # либо chown 10001 + 600 (предпочтительно — только контейнер).
