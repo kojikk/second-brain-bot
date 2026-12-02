@@ -31,6 +31,7 @@ from config import (
     MCP_RETRY_BASE_SEC, MCP_RETRY_MAX_SEC, TIMEZONE, WORKER_POLL_SEC,
 )
 from mcp_client import MCPClient, MCPError, MCPUnavailable
+import tg_api
 from tg_render import to_telegram_html
 
 logger = logging.getLogger(__name__)
@@ -93,11 +94,17 @@ def _build_message(thinking: str, md: str) -> str:
 
 
 async def _send(bot, chat_id: int, md: str, thinking: str = "") -> None:
-    """Отправить ответ агента как Telegram-HTML (с фолбэком в plain).
+    """Отправить ответ агента: rich-сообщение → HTML → plain.
 
-    Если передан thinking — вставляет expandable blockquote перед ответом
-    в том же сообщении.
+    Rich (Bot API 10.1): markdown как есть + размышления в <details>.
+    Любая ошибка rich — на проверенный HTML-путь, затем plain.
     """
+    if config.TG_RICH:
+        try:
+            await tg_api.send_rich_message(chat_id, _to_rich_markdown(md, thinking))
+            return
+        except Exception as e:
+            logger.warning("rich send failed, HTML fallback: %s", e)
     html = _build_message(thinking, md)
     try:
         await bot.send_message(
@@ -110,6 +117,16 @@ async def _send(bot, chat_id: int, md: str, thinking: str = "") -> None:
             await bot.send_message(chat_id, md, disable_web_page_preview=True)
         except Exception as e2:
             logger.error("send failed entirely: %s", e2)
+
+
+def _to_rich_markdown(md: str, thinking: str) -> str:
+    """Размышления — в раскрываемый <details> (GFM-расширение rich-разметки)."""
+    if not thinking:
+        return md
+    escaped = html_module.escape(thinking[:_THINKING_MAX_LEN], quote=False)
+    if len(thinking) > _THINKING_MAX_LEN:
+        escaped += "\n\n…[обрезано]"
+    return f"<details><summary>Размышление</summary>\n\n{escaped}\n\n</details>\n\n{md}"
 
 
 def _confirm_kb(item_id: int) -> InlineKeyboardMarkup:

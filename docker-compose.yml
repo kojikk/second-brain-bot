@@ -61,6 +61,7 @@ services:
       - MCP_TOKEN_FILE=/run/secrets/mcp_token
       - TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram_token
       - NVIDIA_API_KEY_FILE=/run/secrets/nvidia_api_key
+      - BRAVE_API_KEY_FILE=/run/secrets/brave_api_key
       - QUEUE_DB_PATH=/app/data/queue.db
       - USAGE_DB_PATH=/app/data/usage.db
       - GRAPH_DIR=/app/data/graph
@@ -74,6 +75,7 @@ services:
       - mcp_token
       - telegram_token
       - nvidia_api_key
+      - brave_api_key
     volumes:
       - ./data:/app/data
     logging:
@@ -89,5 +91,7 @@ secrets:
     file: ./secrets/telegram_token
   nvidia_api_key:
     file: ./secrets/nvidia_api_key
+  brave_api_key:
+    file: ./secrets/brave_api_key
   # Файлы секретов должны быть читаемы uid контейнера (10001): либо 644,
   # либо chown 10001 + 600 (предпочтительно — только контейнер).

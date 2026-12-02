@@ -61,6 +61,16 @@ AGENT_MD_TTL  = int(os.getenv("AGENT_MD_TTL", "900"))  # сек
 # остаётся на стороне MCP-сервера, без участия пользователя.
 STRUCTURAL_TOOLS = {"move", "promote", "soft_delete"}
 
+# ─── Rich messages и локальные тулы ───────────────────────────────────────────
+# Ответы агента шлём rich-сообщениями (markdown как есть — Bot API 10.1);
+# при любой ошибке — фолбэк на обычный HTML-путь (worker._send).
+TG_RICH = os.getenv("TG_RICH", "1") not in ("0", "false", "no")
+
+# ─── Веб-поиск (Brave Search API, free-tier 2000/мес) ────────────────────────
+BRAVE_API_KEY = _read_secret(os.getenv("BRAVE_API_KEY"), "BRAVE_API_KEY_FILE")
+SEARCH_MAX_RESULTS = int(os.getenv("SEARCH_MAX_RESULTS", "5"))
+SEARCH_RPM = float(os.getenv("SEARCH_RPM", "10"))
+
 # ─── Mini App «Граф» ──────────────────────────────────────────────────────────
 # Встроенный HTTP-сервер отдаёт интерактивный граф вольта как Telegram Mini App.
 # GRAPH_PUBLIC_URL — внешний HTTPS-адрес (Caddy на kojikk-server); если пуст,

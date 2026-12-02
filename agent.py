@@ -35,6 +35,8 @@ from config import (
     NVIDIA_RPM, TOOL_RESULT_MAX_CHARS,
 )
 import usage_tracker
+import web_search  # noqa: F401 — регистрирует локальный тул web_search в bot_tools
+import bot_tools
 from mcp_client import MCPClient
 
 logger = logging.getLogger(__name__)
@@ -272,6 +274,10 @@ async def build_seed(system_prompt: str, today: str, tools: list[dict],
     """
     visible = [t for t in tools if t.get("name") not in AGENT_HIDDEN_TOOLS]
     system = system_prompt + _PROTOCOL.format(today=today, tools=_tools_description(visible))
+    local = bot_tools.describe()
+    if local:
+        # Локальные тулы бота — тот же протокол вызова, другой исполнитель.
+        system += "\n\n## Локальные инструменты бота (не в вольте)\n" + local
     msgs: list[dict] = [{"role": "system", "content": system}]
     for h in history or []:
         msgs.append({"role": h["role"],
@@ -383,6 +389,16 @@ async def run_loop(mcp: MCPClient, messages: list[dict], model: str,
         name = tool_call.get("tool", "")
         args = tool_call.get("args", {}) or {}
         messages.append({"role": "assistant", "content": reply})
+
+        # Локальный тул бота (напр. web_search) — исполняем сами, не через MCP.
+        if name in bot_tools.TOOLS:
+            result = await bot_tools.TOOLS[name].handler(args)
+            result = _cap_result(result)
+            logger.info("step[%d] local %s(%s) → %s", step, name,
+                        list(args.keys()), result[:80])
+            messages.append({"role": "user", "content": f"[tool result] {result}"})
+            used_tool = True
+            continue
 
         # Пауза перед применением структурной/удаляющей операции.
         if name in STRUCTURAL_TOOLS and args.get("confirm") is True:
