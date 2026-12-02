@@ -31,9 +31,10 @@ services:
     restart: unless-stopped
     user: "10001"
     # Healthcheck: Mini App-сервер отвечает на /healthz (поднят вместе с ботом).
+    # ВАЖНО: sys.exit(True) даёт код 1 — сравниваем явно в 0/1.
     healthcheck:
       test: ["CMD", "python", "-c",
-             "import urllib.request,sys; sys.exit(urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5).status == 200)"]
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5).status == 200 else 1)"]
       interval: 60s
       timeout: 10s
       retries: 3
