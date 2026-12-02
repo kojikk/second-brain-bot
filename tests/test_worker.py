@@ -14,7 +14,7 @@ _QUOTA_403 = (
 )
 _BALANCE_402 = "Error code: 402 - Insufficient USD balance"
 
-_BILLING_HINT = "На балансе apinet закончились средства"
+_BILLING_HINT = "На счету LLM-провайдера закончились средства"
 
 
 def test_quota_403_insufficient_user_quota_is_friendly():

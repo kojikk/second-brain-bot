@@ -1,10 +1,11 @@
 """
 Агентский луп: ручной tool-use через JSON-промптинг.
 
-apinet.cloud (OpenAI-совместимый) не поддерживает нативный function calling,
-поэтому модель выбирает формат ответа сама: либо ```tool {json}``` блок, либо
-финальный текст. Инструменты — из Vault MCP (tools/list), исполняются
-client-side (call_tool). На каждый шаг — один инструмент.
+Провайдер — NVIDIA API (OpenAI-совместимый, free-tier). Роутер моделей:
+основная (nemotron-3.5-super-vl), reasoning (step-5-preview) — decide_model.
+Протокол ```tool {json}``` проверен пре-флайтом на nemotron-3.5-super-vl
+(2026-12-02) и переносим на любую чат-модель. Инструменты — из Vault MCP
+(tools/list), исполняются client-side (call_tool). На каждый шаг — один инструмент.
 
 Human-in-the-loop: когда модель хочет применить структурную/удаляющую операцию
 (move/promote/soft_delete с confirm:true), луп НЕ исполняет её, а ставится на
@@ -15,10 +16,12 @@ Human-in-the-loop: когда модель хочет применить стр�
 idempotency_key, детерминированный от ключа очереди и содержимого вызова, —
 повтор из очереди (at-least-once) не плодит дублей в вольте.
 """
+import asyncio
 import hashlib
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 
 from openai import (
@@ -27,8 +30,9 @@ from openai import (
 )
 
 from config import (
-    CLAUDE_API_KEY, CLAUDE_BASE_URL, CLAUDE_MODEL, CLAUDE_THINKING_MODEL,
-    MAX_STEPS, STRUCTURAL_TOOLS, LLM_TIMEOUT_SEC, TOOL_RESULT_MAX_CHARS,
+    NVIDIA_API_KEY, NVIDIA_BASE_URL, NVIDIA_MAIN_MODEL, NVIDIA_THINKING_MODEL,
+    MAX_STEPS, STRUCTURAL_TOOLS, LLM_TIMEOUT_SEC, LLM_TIMEOUT_THINKING_SEC,
+    NVIDIA_RPM, TOOL_RESULT_MAX_CHARS,
 )
 import usage_tracker
 from mcp_client import MCPClient
@@ -50,6 +54,44 @@ def _is_quota_error(text: str) -> bool:
     return "insufficient" in low or "insufficient_user_quota" in low or "预扣费额度" in text
 
 
+# Максимальная пауза в RPM-пливере: если аккаунт уже насыщен запросами, лучше
+# отдать элемент в ретрай очереди, чем стопорить воркер на минуты.
+_RPM_MAX_WAIT_SEC = 5.0
+
+
+class _RateLimiter:
+    """Один token-bucket на аккаунт NVIDIA (free-tier ~40 RPM неофициально).
+
+    Пейсер общий для всех вызовов LLM (агентный луп + транскрипция): аккаунтный
+    лимит считается на ключ, а не на модель.
+    """
+
+    def __init__(self, rpm: float):
+        self._interval = 60.0 / max(rpm, 1.0)
+        self._next = 0.0
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait = self._next - now
+            self._next = max(now, self._next) + self._interval
+        if wait <= 0:
+            return
+        if wait > _RPM_MAX_WAIT_SEC:
+            raise LLMUnavailable(
+                f"локальный RPM-лимит NVIDIA: пауза {wait:.0f}с, элемент в ретрай")
+        await asyncio.sleep(wait)
+
+
+_limiter = _RateLimiter(NVIDIA_RPM)
+
+
+async def acquire_llm_slot() -> None:
+    """Занять слот в общем RPM-пливере (используют agent и transcribe)."""
+    await _limiter.acquire()
+
+
 # Ленивая инициализация: клиент требует api_key, а импорт модуля не должен
 # падать без секретов (тесты/коллекция pytest импортируют agent без креденшелов).
 _llm: AsyncOpenAI | None = None
@@ -60,7 +102,7 @@ def _client() -> AsyncOpenAI:
     if _llm is None:
         # max_retries=0: повторы — на уровне очереди (worker.requeue),
         # иначе SDK-ретраи удлиняют шаг и маскируют причину в логах.
-        _llm = AsyncOpenAI(api_key=CLAUDE_API_KEY, base_url=CLAUDE_BASE_URL,
+        _llm = AsyncOpenAI(api_key=NVIDIA_API_KEY, base_url=NVIDIA_BASE_URL,
                            timeout=LLM_TIMEOUT_SEC, max_retries=0)
     return _llm
 
@@ -152,10 +194,10 @@ class Confirm:
 
 def decide_model(message: str, force_thinking: bool = False) -> str:
     if force_thinking:
-        return CLAUDE_THINKING_MODEL
+        return NVIDIA_THINKING_MODEL
     if any(t in message.lower() for t in THINKING_TRIGGERS):
-        return CLAUDE_THINKING_MODEL
-    return CLAUDE_MODEL
+        return NVIDIA_THINKING_MODEL
+    return NVIDIA_MAIN_MODEL
 
 
 def _tools_description(tools: list[dict]) -> str:
@@ -173,7 +215,7 @@ def _extract_thinking(text: str) -> tuple[str, str]:
     """Извлечь <thinking>...</thinking> блоки из ответа модели.
 
     Возвращает (thinking_text, clean_text): thinking — склеенные размышления,
-    clean — текст без блоков. apinet может проксировать модели с extended
+    clean — текст без блоков. NVIDIA-модели могут отдавать extended
     thinking, которые вставляют эти блоки в ответ как обычный текст.
     """
     parts = re.findall(r"<thinking>(.*?)</thinking>", text, flags=re.DOTALL)
@@ -247,11 +289,16 @@ async def _complete(messages: list[dict], model: str,
     thinking — размышления из <thinking>...</thinking>, пустая строка если нет.
     clean_reply — ответ без thinking-блоков.
     """
-    # Thinking-модели тратят выход на размышления — даём им бюджет пошире.
-    max_tokens = 6144 if "thinking" in model else 2048
+    # Reasoning-модель (Step 5) отвечает ощутимо дольше — свой таймаута и бюджет.
+    is_thinking = model == NVIDIA_THINKING_MODEL
+    max_tokens = 6144 if is_thinking else 2048
+    timeout = LLM_TIMEOUT_THINKING_SEC if is_thinking else LLM_TIMEOUT_SEC
+    # RPM-пейсер до запроса: Sonic-лимит аккаунта общий для всех моделей.
+    await acquire_llm_slot()
     try:
         resp = await _client().chat.completions.create(
             model=model, max_tokens=max_tokens, messages=messages, temperature=0.1,
+            timeout=timeout,
         )
     except (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError) as e:
         # Сеть/таймаут/429/5xx — временные: ретраим элемент, а не хороним его.
@@ -268,8 +315,8 @@ async def _complete(messages: list[dict], model: str,
     msg = resp.choices[0].message if resp.choices else None
     content = (msg.content if msg else "") or ""
     thinking, clean = _extract_thinking(content)
-    # apinet отдаёт extended thinking отдельным полем reasoning_content
-    # (проверено вживую на claude-sonnet-4-6-thinking), а не <thinking>-блоками.
+    # reasoning-модели отдают размышления отдельным полем reasoning_content
+    # (проверено вживую на step-5-preview и nano-omni), а не <thinking>-блоками.
     reasoning = (getattr(msg, "reasoning_content", None) or "").strip() if msg else ""
     if reasoning and not thinking:
         thinking = reasoning

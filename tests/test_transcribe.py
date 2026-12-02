@@ -26,6 +26,7 @@ async def test_transcribe_returns_text(monkeypatch):
 
     assert result == "привет мир"
     fake.chat.completions.create.assert_called_once()
+    assert fake.chat.completions.create.call_args.kwargs["model"] == transcribe.TRANSCRIBE_MODEL
 
 
 @pytest.mark.asyncio

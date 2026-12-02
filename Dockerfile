@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # Системные зависимости: ffmpeg для конвертации OGG/Opus → WAV
-# (apinet не принимает OGG на /audio/transcriptions).
+# (голосовые Telegram приходят в OGG, LLM-модели шлём WAV).
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 

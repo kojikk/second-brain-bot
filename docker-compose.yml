@@ -60,7 +60,7 @@ services:
       - no_proxy=192.168.1.50,192.168.1.0/24,127.0.0.1,localhost
       - MCP_TOKEN_FILE=/run/secrets/mcp_token
       - TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram_token
-      - CLAUDE_API_KEY_FILE=/run/secrets/claude_api_key
+      - NVIDIA_API_KEY_FILE=/run/secrets/nvidia_api_key
       - QUEUE_DB_PATH=/app/data/queue.db
       - USAGE_DB_PATH=/app/data/usage.db
       - GRAPH_DIR=/app/data/graph
@@ -86,5 +86,5 @@ secrets:
     file: ./secrets/mcp_token
   telegram_token:
     file: ./secrets/telegram_token
-  claude_api_key:
-    file: ./secrets/claude_api_key
+  nvidia_api_key:
+    file: ./secrets/nvidia_api_key

@@ -1,12 +1,11 @@
 """
 Транскрипция голосовых сообщений Telegram.
 
-apinet.cloud НЕ реализует /audio/transcriptions (возвращает «not implemented»).
-Вместо этого аудио отправляется через /chat/completions с content-type
-input_audio — тот же эндпоинт, что работает для текстового чата.
-
-Голосовые Telegram приходят в OGG/Opus; конвертируем в WAV 16kHz через ffmpeg
-(добавлен в Dockerfile), потом base64-кодируем и кладём в input_audio.
+Провайдер — NVIDIA API (OpenAI-совместимый). Аудио идёт через /chat/completions
+с content-type input_audio в мультимодальную nemotron-3-nano-omni (проверено
+вживую 2026-12-02: 200 + расшифровка). Голосовые Telegram приходят в OGG/Opus;
+конвертируем в WAV 16kHz через ffmpeg (добавлен в Dockerfile), потом
+base64-кодируем и кладём в input_audio. RPM-пейсер общий с агентом.
 """
 import base64
 import logging
@@ -14,7 +13,8 @@ import subprocess
 
 from openai import AsyncOpenAI
 
-from config import CLAUDE_API_KEY, CLAUDE_BASE_URL, TRANSCRIBE_MODEL
+from config import LLM_TIMEOUT_SEC, NVIDIA_API_KEY, NVIDIA_BASE_URL, TRANSCRIBE_MODEL
+from agent import acquire_llm_slot
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,9 @@ _PROMPT = (
 def _client() -> AsyncOpenAI:
     global _llm
     if _llm is None:
-        _llm = AsyncOpenAI(api_key=CLAUDE_API_KEY, base_url=CLAUDE_BASE_URL)
+        # max_retries=0: ретраит воркер/вызывающий код, не SDK.
+        _llm = AsyncOpenAI(api_key=NVIDIA_API_KEY, base_url=NVIDIA_BASE_URL,
+                           timeout=LLM_TIMEOUT_SEC, max_retries=0)
     return _llm
 
 
@@ -60,8 +62,8 @@ def _to_wav(audio: bytes) -> bytes:
 async def transcribe(audio: bytes, filename: str = "voice.ogg") -> str:
     """Распознать речь из аудио-байтов. Возвращает текст (может быть пустым).
 
-    Использует chat/completions с multimodal input_audio вместо
-    /audio/transcriptions, который на apinet не реализован.
+    Использует chat/completions с multimodal input_audio
+    (nano-omni принимает аудио — проверено вживую 2026-12-02).
     Бросает исключение при сетевой/биллинговой ошибке.
     """
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "ogg"

@@ -20,17 +20,26 @@ def _read_secret(value: str | None, file_env: str) -> str | None:
     return value
 
 
-# ─── LLM (Claude через apinet, OpenAI-совместимый) ────────────────────────────
-# Базовая модель — Sonnet 4.6; «тяжёлый» режим — та же модель с extended thinking
-# (apinet выставляет её отдельным id с суффиксом -thinking).
-CLAUDE_API_KEY        = _read_secret(os.getenv("CLAUDE_API_KEY"), "CLAUDE_API_KEY_FILE")
-CLAUDE_BASE_URL       = os.getenv("CLAUDE_BASE_URL", "https://apinet.cloud/v1")
-CLAUDE_MODEL          = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
-CLAUDE_THINKING_MODEL = os.getenv("CLAUDE_THINKING_MODEL", "claude-sonnet-4-6-thinking")
+# ─── LLM (NVIDIA API, OpenAI-совместимый, free-tier) ──────────────────────────
+# apinet.cloud удалён (декабрь 2026): минусовой баланс и dead-letter каждого
+# сообщения. Роутер моделей — в agent.decide_model.
+NVIDIA_API_KEY  = _read_secret(os.getenv("NVIDIA_API_KEY"), "NVIDIA_API_KEY_FILE")
+NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+NVIDIA_MAIN_MODEL     = os.getenv("NVIDIA_MAIN_MODEL",
+                                  "nvidia/nemotron-3.5-super-vl-120b-a12b")
+NVIDIA_THINKING_MODEL = os.getenv("NVIDIA_THINKING_MODEL", "stepfun-ai/step-5-preview")
+NVIDIA_FAST_MODEL     = os.getenv("NVIDIA_FAST_MODEL",
+                                  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+# Транскрипция голосовых: мультимодальная omni-модель тем же клиентом
+# (проверено вживую 2026-12-02 — audio через input_audio).
+TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", NVIDIA_FAST_MODEL)
 
-# Транскрипция голосовых: apinet НЕ имеет whisper-канала, аудио распознаёт
-# мультимодальная модель на эндпоинте /audio/transcriptions тем же ключом/egress'ом.
-TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gemini-2.5-flash")
+# Общий RPM-лимит: free-tier NVIDIA ~40 RPM на аккаунт (неофициально), поэтому
+# один bucket на ВСЕ вызовы LLM (луп + транскрипция), а не на модель.
+NVIDIA_RPM = float(os.getenv("NVIDIA_RPM", "35"))
+# Таймауты: reasoning-модель (Step 5, 600B) отвечает ощутимо дольше основной.
+LLM_TIMEOUT_SEC           = float(os.getenv("LLM_TIMEOUT_SEC", "120"))
+LLM_TIMEOUT_THINKING_SEC  = float(os.getenv("LLM_TIMEOUT_THINKING_SEC", "300"))
 
 # ─── Telegram ─────────────────────────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN       = _read_secret(os.getenv("TELEGRAM_BOT_TOKEN"), "TELEGRAM_BOT_TOKEN_FILE")
@@ -92,15 +101,14 @@ DONE_KEEP_DAYS = int(os.getenv("DONE_KEEP_DAYS", "30"))
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Moscow")
 
 # ─── Учёт расхода токенов ─────────────────────────────────────────────────────
-PRICING = {
-    "claude-sonnet-4-6":          {"input": 3.00, "output": 15.00},
-    "claude-sonnet-4-6-thinking": {"input": 3.00, "output": 15.00},
-    "claude-haiku-4-5-20251001":  {"input": 1.00, "output": 5.00},
-}
-USAGE_SOURCE       = os.getenv("USAGE_SOURCE", "estimate")
-CHARS_PER_TOKEN    = float(os.getenv("CHARS_PER_TOKEN", "3.5"))
-MONTHLY_BUDGET_USD = float(os.getenv("MONTHLY_BUDGET_USD", "50"))
-USAGE_DB_PATH      = os.getenv("USAGE_DB_PATH", "/app/data/usage.db")
+# NVIDIA free-tier денег не тратит: PRICING пустой → стоимость 0 (оставлен для
+# провайдеров с оплатой). Учитываем токены и счётчик запросов против квоты.
+PRICING: dict[str, dict[str, float]] = {}
+USAGE_SOURCE = os.getenv("USAGE_SOURCE", "provider")
+CHARS_PER_TOKEN = float(os.getenv("CHARS_PER_TOKEN", "3.5"))
+# Суточная квота запросов free-tier NVIDIA (~10k на аккаунт, неофициально).
+NVIDIA_DAILY_REQUEST_QUOTA = int(os.getenv("NVIDIA_DAILY_REQUEST_QUOTA", "10000"))
+USAGE_DB_PATH = os.getenv("USAGE_DB_PATH", "/app/data/usage.db")
 
 
 def validate() -> None:
@@ -108,7 +116,7 @@ def validate() -> None:
     missing = [
         name for name, val in (
             ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
-            ("CLAUDE_API_KEY", CLAUDE_API_KEY),
+            ("NVIDIA_API_KEY", NVIDIA_API_KEY),
             ("MCP_TOKEN", MCP_TOKEN),
             ("MCP_URL", MCP_URL),
         ) if not val

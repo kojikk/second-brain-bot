@@ -78,18 +78,24 @@ def test_extract_thinking_multiline():
     assert clean == "Ответ"
 
 
-# --- decide_model: Sonnet 4.6 база, thinking для тяжёлого ---
+# --- decide_model: NVIDIA-роутер, основная / reasoning ---
 
 def test_decide_model_default_is_base():
-    assert agent.decide_model("запиши мысль про кофе") == agent.CLAUDE_MODEL
+    assert agent.decide_model("запиши мысль про кофе") == agent.NVIDIA_MAIN_MODEL
 
 
 def test_decide_model_triggers_thinking():
-    assert agent.decide_model("проанализируй мой план") == agent.CLAUDE_THINKING_MODEL
+    assert agent.decide_model("проанализируй мой план") == agent.NVIDIA_THINKING_MODEL
 
 
 def test_decide_model_force_thinking():
-    assert agent.decide_model("привет", force_thinking=True) == agent.CLAUDE_THINKING_MODEL
+    assert agent.decide_model("привет", force_thinking=True) == agent.NVIDIA_THINKING_MODEL
+
+
+def test_no_apinet_left_in_agent_namespace():
+    """apinet снос полный: старых имён в модуле нет."""
+    assert not any(name.startswith("CLAUDE_") for name in dir(agent)), \
+        "agent ещё ссылается на CLAUDE_*"
 
 
 def test_graph_upsert_gets_idempotency():
@@ -147,7 +153,7 @@ async def test_prefetch_satisfies_vault_guard(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_complete_reads_reasoning_content(monkeypatch):
-    """apinet кладёт extended thinking в message.reasoning_content — не теряем его."""
+    """Reasoning-модель кладёт размышления в message.reasoning_content — не теряем."""
     from types import SimpleNamespace
 
     fake_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
@@ -164,9 +170,63 @@ async def test_complete_reads_reasoning_content(monkeypatch):
 
     thinking, clean = await agent._complete(
         [{"role": "user", "content": "столица Франции?"}],
-        "claude-sonnet-4-6-thinking", "capture")
+        agent.NVIDIA_THINKING_MODEL, "capture")
     assert thinking == "думаю про столицы"
     assert clean == "Париж."
+
+
+# --- RPM-пейсер и таймауты ---
+
+@pytest.mark.asyncio
+async def test_rpm_limiter_paces_and_caps_wait(monkeypatch):
+    """Пейсер выдерживает интервал; при переполненном бакете — LLMUnavailable."""
+    from agent import LLMUnavailable, _RateLimiter
+
+    slept = []
+    real_sleep = agent.asyncio.sleep
+    monkeypatch.setattr(agent.asyncio, "sleep",
+                        lambda s: slept.append(s) or real_sleep(0))
+
+    lim = _RateLimiter(rpm=6000)          # интервал 0.01с
+    await lim.acquire()                   # первый — без паузы
+    await lim.acquire()                   # второй — пауза ~0.01
+    assert slept and slept[0] > 0
+
+    monkeypatch.setattr(agent, "_RPM_MAX_WAIT_SEC", 0.0001)
+    tiny = _RateLimiter(rpm=1)            # интервал 60с > лимита паузы
+    await tiny.acquire()
+    with pytest.raises(LLMUnavailable):
+        await tiny.acquire()
+
+
+@pytest.mark.asyncio
+async def test_complete_uses_thinking_timeout(monkeypatch):
+    """Reasoning-модель получает увеличенный таймаут, основная — обычный."""
+    from types import SimpleNamespace
+    seen = {}
+
+    class _Completions:
+        async def create(self, **kw):
+            seen.update(kw)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content="ок", reasoning_content=""))])
+
+    monkeypatch.setattr(agent, "_client", lambda: SimpleNamespace(
+        chat=SimpleNamespace(completions=_Completions())))
+    monkeypatch.setattr(agent.usage_tracker, "record_completion",
+                        lambda *a, **kw: None)
+    monkeypatch.setattr(agent, "acquire_llm_slot", _noop)
+
+    await agent._complete([{"role": "user", "content": "x"}],
+                          agent.NVIDIA_THINKING_MODEL, "capture")
+    assert seen["timeout"] == agent.LLM_TIMEOUT_THINKING_SEC
+    await agent._complete([{"role": "user", "content": "x"}],
+                          agent.NVIDIA_MAIN_MODEL, "capture")
+    assert seen["timeout"] == agent.LLM_TIMEOUT_SEC
+
+
+async def _noop():
+    return None
 
 
 class _FakeMCP:

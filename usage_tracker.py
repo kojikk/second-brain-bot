@@ -1,9 +1,8 @@
 """
 Учёт расхода токенов и стоимости запросов к LLM (локальный SQLite).
 
-Числа берутся либо из ответа провайдера (USAGE_SOURCE=provider), либо
-оцениваются по длине текста (USAGE_SOURCE=estimate) — последнее надёжнее на
-apinet.cloud, который присылает недостоверный usage.
+Числа берутся из ответа провайдера (USAGE_SOURCE=provider): NVIDIA
+отдаёт корректный usage. Оценка по длине (estimate) — запасной вариант.
 
 Здесь только запись/аналитика; сам вызов LLM делает agent.py (AsyncOpenAI).
 """
@@ -14,7 +13,7 @@ from datetime import datetime, timezone, timedelta
 
 from config import (
     PRICING, USAGE_SOURCE, CHARS_PER_TOKEN,
-    MONTHLY_BUDGET_USD, USAGE_DB_PATH,
+    NVIDIA_DAILY_REQUEST_QUOTA, USAGE_DB_PATH,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,9 +53,10 @@ def estimate_tokens(text: str) -> int:
 
 
 def _cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    price = PRICING.get(model)
+    # Пустой PRICING (NVIDIA free-tier) → стоимость 0: учитываем объём, не деньги.
+    price = PRICING.get(model) if PRICING else None
     if not price:
-        price = max(PRICING.values(), key=lambda p: p["output"]) if PRICING else {"input": 0, "output": 0}
+        return 0.0
     return prompt_tokens / 1_000_000 * price["input"] + completion_tokens / 1_000_000 * price["output"]
 
 
@@ -160,24 +160,24 @@ def format_usage_report() -> str:
     last = last_request()
     day = stats_period(24)
     week = stats_period(24 * 7)
-    spent = month_spend()
-    budget = MONTHLY_BUDGET_USD
-    pct = (spent / budget * 100) if budget else 0
+    quota = NVIDIA_DAILY_REQUEST_QUOTA
+    pct = (day["n"] / quota * 100) if quota else 0
 
-    lines = ["**Расход API**"]
+    lines = ["**Расход API** (free tier)"]
 
     if last:
         model_short = last["model"].split("/")[-1]
         lines.append(
             f"последний запрос — {model_short} · {last['request_type']} · "
-            f"{_fmt_int(last['total_tokens'])} ток · ${last['cost_usd']:.4f}"
+            f"{_fmt_int(last['total_tokens'])} ток"
         )
     else:
         lines.append("последний запрос — *нет данных*")
 
-    lines.append(f"сутки — {day['n']} запр · {_fmt_int(day['tt'])} ток · ${day['cost']:.2f}")
-    lines.append(f"неделя — {week['n']} запр · {_fmt_int(week['tt'])} ток · ${week['cost']:.2f}")
-    lines.append(f"\n**Бюджет месяца:** ${spent:.2f} / ${budget:.2f} ({pct:.0f}%)")
+    lines.append(f"сутки — {day['n']} запр · {_fmt_int(day['tt'])} ток")
+    lines.append(f"неделя — {week['n']} запр · {_fmt_int(week['tt'])} ток")
+    if quota:
+        lines.append(f"\n**Квота запросов:** {day['n']} / {_fmt_int(quota)} за сутки ({pct:.0f}%)")
     if USAGE_SOURCE == "estimate":
-        lines.append("\n*Токены — локальная оценка (apinet присылает недостоверный usage).*")
+        lines.append("\n*Токены — локальная оценка (провайдер не прислал usage).*")
     return "\n".join(lines)
