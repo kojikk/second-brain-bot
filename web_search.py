@@ -139,12 +139,15 @@ async def read_url(args: dict) -> str:
     if not url.startswith(("http://", "https://")):
         return "нужен http(s) URL"
     try:
+        # fetch через httpx (есть в образе, egress через прокси из env):
+        # trafilatura.fetch_url тянет requests, которого в образе нет.
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.get(url)
+        if resp.status_code != 200:
+            return f"страница вернула HTTP {resp.status_code}: {url}"
         import trafilatura
 
-        downloaded = await asyncio.to_thread(trafilatura.fetch_url, url)
-        if not downloaded:
-            return f"не удалось скачать страницу: {url}"
-        text = await asyncio.to_thread(trafilatura.extract, downloaded)
+        text = await asyncio.to_thread(trafilatura.extract, resp.text)
     except Exception as e:
         logger.warning("read_url failed: %s", e)
         return f"не удалось прочитать страницу: {e}"

@@ -226,11 +226,25 @@ async def test_exa_formats_semantic_results(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_read_url_extracts_text(monkeypatch):
-    """Trafilatura-извлечение уходит в результат с капом символов."""
+    """Fetch через httpx, извлечение через trafilatura, с капом символов."""
+    import httpx
     import trafilatura
 
-    monkeypatch.setattr(trafilatura, "fetch_url",
-                        lambda url: f"<html>{url}</html>")
+    class _Resp:
+        status_code = 200
+        text = "<html><article>текст</article></html>"
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: _Client())
     monkeypatch.setattr(trafilatura, "extract",
                         lambda html: "x" * 20000)
     monkeypatch.setattr(web_search, "READ_URL_MAX_CHARS", 1000)
@@ -241,6 +255,30 @@ async def test_read_url_extracts_text(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_read_url_http_error(monkeypatch):
+    """Не-200 отдаём понятным текстом, не исключением."""
+    import httpx
+
+    class _Resp:
+        status_code = 403
+        text = "blocked"
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: _Client())
+    out = await web_search.read_url({"url": "https://a.example/x"})
+    assert "403" in out
+
+
+@pytest.mark.asyncio
 async def test_read_url_rejects_non_http(monkeypatch):
     out = await web_search.read_url({"url": "ftp://example.com"})
     assert "http" in out
@@ -248,9 +286,24 @@ async def test_read_url_rejects_non_http(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_read_url_empty_extraction(monkeypatch):
+    import httpx
     import trafilatura
 
-    monkeypatch.setattr(trafilatura, "fetch_url", lambda url: "<html></html>")
+    class _Resp:
+        status_code = 200
+        text = "<html></html>"
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: _Client())
     monkeypatch.setattr(trafilatura, "extract", lambda html: "")
     out = await web_search.read_url({"url": "https://paywall.example"})
     assert "Paywall" in out or "сниппеты" in out
